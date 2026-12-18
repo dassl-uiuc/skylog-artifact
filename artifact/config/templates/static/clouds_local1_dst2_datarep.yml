@@ -1,0 +1,9 @@
+clouds:
+  - name: cloud1
+    log_type: kafka
+    prop_path: "data_consumer.properties"
+    is_main: true
+  - name: cloud2
+    log_type: kafka
+    prop_path: "data_producer.properties"
+    is_main: false

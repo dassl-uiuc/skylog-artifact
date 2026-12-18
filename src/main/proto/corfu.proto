@@ -1,0 +1,317 @@
+syntax = "proto3";
+
+package corfu;
+
+option java_multiple_files = true;
+option java_package = "org.dassl.skylog.corfu.proto";
+option java_outer_classname = "CorfuProto";
+
+// ---------------------------------------------------------------------------
+// Corfu baseline for SkyLog.
+//
+// Appends do NOT appear here: they go through Apache Ratis as an opaque Message
+// carrying a serialized `Entry`, and the reply carries a serialized `AppendResult`.
+// Everything else -- sequencer, range reads, seal/state, commit marks -- is gRPC.
+//
+// Convention: errors are returned as in-band `Status` codes, never as gRPC error
+// status. Overwrites, holes and stale epochs are expected outcomes on this path,
+// not exceptional ones, and in-band status lets a reply still carry the fields
+// (winning writer, commit mark, current epoch) the client needs to make progress.
+// ---------------------------------------------------------------------------
+
+message StreamId {
+  string stream = 1;
+  int32  shard  = 2;
+}
+
+enum Status {
+  OK               = 0;
+  ERR_OVERWRITTEN  = 1;  // write-once violation; see existing_writer_* on AppendResult
+  ERR_UNWRITTEN    = 2;  // read hit a hole at or below highest_readable
+  ERR_SEALED       = 3;  // this epoch has been sealed; refresh the layout
+  ERR_WRONG_EPOCH  = 4;  // request epoch != server epoch; refresh the layout
+  ERR_OUT_OF_RANGE = 5;  // read above highest_readable
+  ERR_NOT_IN_SET   = 6;  // position predates this set's start_position (see Layout)
+  ERR_IO           = 7;
+}
+
+// A single log entry. The payload is the client's bytes VERBATIM -- the benchmark
+// stores a send timestamp in the first 8 bytes and parses it back out on read, so
+// nothing may be prefixed or wrapped around it.
+message Entry {
+  uint64 position   = 1;
+  uint64 epoch      = 2;
+  bytes  payload    = 3;
+  string writer_id  = 4;
+  uint64 writer_seq = 5;
+  bool   junk       = 6;  // hole-fill marker; surfaces to the reader as a null payload
+}
+
+// Ratis reply payload for an append.
+message AppendResult {
+  Status status              = 1;
+  uint64 epoch               = 2;
+  uint64 position            = 3;
+  // Set on ERR_OVERWRITTEN. If these match the caller's own identity the append is
+  // its own earlier attempt landing twice and must be treated as success -- Ratis's
+  // retry cache normally prevents this, but a client-level retry after a layout
+  // refresh can still produce it.
+  string existing_writer_id  = 4;
+  uint64 existing_writer_seq = 5;
+  bool   existing_junk       = 6;
+  uint64 commit_mark         = 7;  // piggybacked; feeds getWatermarkOffset()
+}
+
+// ---------------------------------------------------------------------------
+// Sequencer -- one process per cloud; the layout names which one is active.
+// Keeping a process alive in every cloud keeps JVM startup off the
+// reconfiguration critical path, so a `move` measures the protocol itself.
+// ---------------------------------------------------------------------------
+
+service Sequencer {
+  rpc NextToken (TokenRequest)    returns (TokenReply);
+  rpc QueryTail (TailQuery)       returns (TailReply);
+  rpc Activate  (ActivateRequest) returns (TailReply);  // reconfiguration only
+}
+
+// One position per request, no batching: the sequencer round trip is part of what we are
+// measuring, so amortizing it away across several appends would understate Corfu's append latency.
+message TokenRequest {
+  StreamId id        = 1;
+  uint64   epoch     = 2;
+  string   client_id = 3;
+}
+
+message TokenReply {
+  Status status   = 1;
+  uint64 epoch    = 2;
+  uint64 position = 3;
+}
+
+message TailQuery {
+  StreamId id    = 1;
+  uint64   epoch = 2;
+}
+
+message TailReply {
+  Status status = 1;
+  uint64 epoch  = 2;
+  uint64 tail   = 3;  // next unassigned position
+}
+
+// Installs a recovered counter at a new epoch. Sent by CorfuAdmin during
+// reconfiguration after sealing every replica and collecting their tails.
+message ActivateRequest {
+  StreamId id        = 1;
+  uint64   new_epoch = 2;
+  uint64   tail      = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Storage unit -- runs on every Ratis peer, beside the state machine.
+// Reads are served from the local replica; appends never come through here.
+// ---------------------------------------------------------------------------
+
+service StorageUnit {
+  rpc ReadRange (ReadRangeRequest) returns (ReadRangeReply);
+  rpc GetState  (StateRequest)     returns (StateReply);
+  // Chain-tail leader -> upstream replicas. One small message every few ms, independent of
+  // record rate. This is what lets a home-cloud reader serve reads locally at all.
+  // Unary rather than a bidi stream: at a few hundred calls a second the efficiency difference
+  // is irrelevant here, and it removes the stream lifecycle as a failure mode.
+  rpc AdvanceMark (MarkUpdate) returns (MarkAck);
+}
+
+// ---------------------------------------------------------------------------
+// Append unit -- the write side of a replica set, addressed as one storage unit.
+//
+// Used ONLY by the object-storage engine. The Raft engine keeps its Ratis client: there
+// appends ride the replicated log as a RaftCommand, which is what orders them against
+// seals, and routing them through gRPC would add a hop to a path that already works.
+//
+// So this service exists because an object-store set has no replicated log and no leader
+// -- it is one server fronting one bucket, and a write is an ordinary RPC to it. A server
+// registers StorageUnit always and this only when its engine answers writes directly.
+//
+// Errors stay in-band here as everywhere else in this file: a sealed epoch and a
+// write-once collision are ordinary answers, not transport failures, and the reply has
+// to carry the winning writer's identity and the commit mark for the client to make
+// progress. A gRPC error status would lose all of that.
+// ---------------------------------------------------------------------------
+
+service AppendUnit {
+  rpc Append (AppendRequest) returns (AppendResult);
+  // Several records in one call. Each still carries its own sequencer-assigned position and gets
+  // its own outcome back: one refused position must not fail its neighbours, which a single
+  // AppendResult could not express.
+  //
+  // The sequencer is still consulted once per record -- only the storage RPC is batched. A token
+  // per append is deliberate (see TokenRequest), and amortizing it away would change what the
+  // measurement means rather than just how records are shipped.
+  rpc AppendBatch (AppendBatchRequest) returns (AppendBatchResult);
+  // The object engine's seal. Under Raft a seal is a log command, and being ordered in
+  // the log is what makes the marks it reports final; with one server per set that comes
+  // instead from raising the barrier and then draining what is already buffered. Either
+  // way the marks must be final on return -- CorfuAdmin activates the next epoch's
+  // sequencer just past them.
+  rpc Seal (SealRequest) returns (SealResult);
+}
+
+message AppendRequest {
+  StreamId id    = 1;
+  Entry    entry = 2;
+}
+
+message AppendBatchRequest {
+  StreamId       id      = 1;
+  repeated Entry entries = 2;
+}
+
+// Results in the same order as the request's entries, one per record.
+message AppendBatchResult {
+  repeated AppendResult results = 1;
+}
+
+message SealRequest {
+  StreamId id        = 1;
+  uint64   new_epoch = 2;
+}
+
+enum Consistency {
+  // Bounded by the commit mark pushed from the chain tail (the mirror set).
+  COMMITTED = 0;
+  // Bounded only by this replica's own contiguous prefix. Ablation only: a home
+  // reader in this mode can surface entries the mirror never received.
+  LOCAL     = 1;
+}
+
+message ReadRangeRequest {
+  StreamId    id          = 1;
+  uint64      epoch       = 2;
+  uint64      from        = 3;
+  uint32      max_entries = 4;
+  uint32      max_bytes   = 5;
+  // Long-poll budget. Mandatory: without it a caught-up consumer busy-spins,
+  // because SkyLogConsumer's read loop has no sleep of its own.
+  uint32      wait_ms     = 6;
+  Consistency consistency = 7;
+  // Hold the reply until this many records are available, or wait_ms expires --
+  // Kafka's fetch.min.bytes, expressed in records because that is what this reader
+  // counts. Zero or one is the existing behaviour: answer as soon as anything is
+  // there. Above that, a fetch trades latency for a bigger batch, which is the
+  // tradeoff Kafka's default (fetch.min.bytes=1) declines and a tuned one takes.
+  uint32      min_entries = 8;
+}
+
+message ReadRangeReply {
+  Status          status           = 1;
+  uint64          epoch            = 2;
+  repeated Entry  entries          = 3;
+  uint64          next_position    = 4;  // resume cursor
+  uint64          highest_readable = 5;  // commit mark, or contiguous prefix under LOCAL
+  uint64          max_written      = 6;
+  // next_position is unwritten but below highest_readable, so it is a real hole.
+  // After corfu.hole.fill.timeout.ms the reader fills it (an ordinary Ratis append
+  // with junk=true) and moves on.
+  bool            hole_at_next     = 7;
+}
+
+// Seal is a log command, not an RPC. Ordering it against appends in the replicated log is what
+// lets a whole replica set behave like one of Corfu's write-once storage units: by the time the
+// seal applies, Raft has already applied every append ordered before it, so the high-water mark it
+// reports is final. Nothing has to drain a pipeline or poll for the tail to stop moving.
+message SealCommand {
+  uint64 new_epoch = 1;
+}
+
+message SealResult {
+  Status status         = 1;
+  uint64 epoch          = 2;
+  uint64 max_written    = 3;
+  uint64 max_contiguous = 4;
+}
+
+// Everything submitted to Raft. The oneof is what keeps appends and seals in a single order.
+message RaftCommand {
+  oneof command {
+    Entry       append = 1;
+    SealCommand seal   = 2;
+  }
+}
+
+message StateRequest {
+  StreamId id = 1;
+}
+
+message StateReply {
+  Status status         = 1;
+  uint64 epoch          = 2;
+  uint64 max_written    = 3;
+  uint64 max_contiguous = 4;
+  uint64 commit_mark    = 5;
+  bool   sealed         = 6;
+  bool   is_leader      = 7;
+}
+
+message MarkUpdate {
+  StreamId id             = 1;
+  uint64   epoch          = 2;
+  uint64   mark           = 3;
+  uint64   sent_at_millis = 4;
+}
+
+message MarkAck {
+  uint64 observed_mark = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Replica -- primary -> backup, under the primary-backup engine only.
+//
+// A separate service rather than a flag on AppendUnit.Append, because the two calls
+// mean different things and must not be confused: an Append is a client's request that
+// the *set* store a record, and a Replicate is the primary telling a backup to store
+// one it has already ordered. A backup that received an Append would fan it out again,
+// which is an infinite regress; keeping them apart makes that unrepresentable rather
+// than something a boolean has to be checked for.
+//
+// The primary sends to both backups in parallel and waits for both before acking, so a
+// record is in three page caches before its client hears about it -- the same bar the
+// Raft engine clears with unsafe-flush enabled, and the reason the two are comparable.
+//
+// A backup does not decide write-once: the primary already did, and it is the set's one
+// serialization point. So a backup applies what it is given and reports whether it
+// stuck, which is why the reply is this small.
+// ---------------------------------------------------------------------------
+
+service Replica {
+  // Follower -> leader. The follower asks for records from where it left off, and the
+  // offset it asks from is itself the acknowledgement that everything below is stored
+  // -- so there is no separate ack message, exactly as in Kafka's follower fetch.
+  rpc FetchReplica (ReplicaFetchRequest) returns (ReplicaFetchReply);
+}
+
+message ReplicaFetchRequest {
+  StreamId id       = 1;
+  string   peer_id  = 2;   // which follower is asking; the leader tracks a LEO per peer
+  // The follower's log end offset: it holds every position below this. Asking for it is
+  // what acknowledges the previous batch, which is why no reply field carries an ack.
+  uint64   from     = 3;
+  uint32   max_entries = 4;
+  uint32   max_bytes   = 5;
+  // Long-poll budget. A follower parks here when caught up, so the append that produces
+  // the next record completes its fetch -- the same purgatory the read path uses. This
+  // is what keeps a round trip off the critical path: the request is already waiting
+  // when the record arrives.
+  uint32   wait_ms  = 6;
+}
+
+message ReplicaFetchReply {
+  Status status = 1;
+  uint64 epoch  = 2;
+  // Records at and above the requested offset, in position order. Unlike ReadRange these
+  // are NOT bounded by what is readable: a follower must receive records before they are
+  // committed, since its receiving them is what makes them committed.
+  repeated Entry entries = 3;
+  // Where to ask from next.
+  uint64 next_position = 4;
+}

@@ -1,0 +1,6 @@
+# Used by PropertiesUtilsTest (classpath fallback for the conf-dir override).
+zookeeper.connect: "classpath-zk:2181"
+clouds:
+  - name: cloud1
+    log_type: kafka
+    prop_path: conftest_cloud1.properties

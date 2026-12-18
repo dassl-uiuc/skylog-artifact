@@ -1,0 +1,28 @@
+<configuration>
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} %-5level %logger{36} %file:%line - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!-- Suppress all Kafka internals -->
+    <logger name="org.apache.kafka" level="ERROR"/>
+    <logger name="org.apache.kafka.clients" level="ERROR"/>
+    <logger name="org.apache.kafka.common.metrics" level="OFF"/>
+    <logger name="org.apache.kafka.common.utils.AppInfoParser" level="OFF"/>
+    <logger name="kafka" level="ERROR"/>
+    <logger name="kafka.controller" level="OFF"/>
+    <logger name="kafka.server.KafkaServer" level="OFF"/>
+    <logger name="kafka.log" level="OFF"/>
+
+    <!-- Spring Kafka -->
+    <logger name="org.springframework.kafka" level="ERROR"/>
+    <logger name="org.springframework.kafka.test" level="ERROR"/>
+
+    <!-- Your application -->
+    <logger name="org.dassl.skylog" level="DEBUG"/>
+
+    <root level="WARN">
+        <appender-ref ref="STDOUT"/>
+    </root>
+</configuration>

@@ -1,0 +1,36 @@
+<configuration>
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} %file:%line - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <logger name="org.apache.kafka.clients.producer.ProducerConfig" level="WARN"/>
+    <logger name="org.apache.kafka.clients.consumer.ConsumerConfig" level="WARN"/>
+    <logger name="org.apache.kafka.clients.admin.AdminClientConfig" level="WARN"/>
+    <logger name="org.apache.zookeeper" level="WARN"/>
+    <logger name="org.apache.curator" level="WARN"/>
+
+    <!-- Keep general Kafka logs at INFO -->
+    <logger name="org.apache.kafka" level="WARN"/>
+
+    <!--
+      Ratis logs every failed client request at ERROR with a full stack trace, including the ones
+      that are normal control flow here: being told "sealed epoch" is how a client learns to
+      refresh its layout, and one reconfiguration rejects every in-flight append at once.
+
+      Measured on a single move-mirror run: 2,205 of these events dragged 98,523 stack frames into
+      the producer log: 89% of 110,330 lines, for events the client handles by design.
+
+      Nothing is lost by silencing it. CorfuAppender classifies every one of these failures itself
+      (RejectMarker for a status, otherwise a retryable transport error) and logs them at DEBUG, so
+      raising org.dassl.skylog.corfu.client to DEBUG brings back the detail without the stacks.
+      Genuine failures still surface: as a negative offset from send(), in the producer's own
+      counters, and in the other Ratis loggers, which are untouched.
+    -->
+    <logger name="org.apache.ratis.client.impl.OrderedAsync" level="OFF"/>
+
+    <root level="info">
+        <appender-ref ref="STDOUT" />
+    </root>
+</configuration>
